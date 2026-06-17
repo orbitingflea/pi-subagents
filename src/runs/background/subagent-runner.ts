@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import type { Message } from "@earendil-works/pi-ai";
 import { writeAtomicJson } from "../../shared/atomic-json.ts";
 import { appendJsonl, getArtifactPaths } from "../../shared/artifacts.ts";
+import { buildRunnerCrashResultPayload } from "./crash-result.ts";
 import { PI_CODING_AGENT_PACKAGE, getPiSpawnCommand, resolveInstalledPiPackageRoot } from "../shared/pi-spawn.ts";
 import { captureSingleOutputSnapshot, finalizeSingleOutput, formatSavedOutputReference, resolveSingleOutput, type SingleOutputSnapshot } from "../shared/single-output.ts";
 import {
@@ -135,6 +136,7 @@ interface StepResult {
 	model?: string;
 	attemptedModels?: string[];
 	modelAttempts?: ModelAttempt[];
+	usage?: Usage;
 	artifactPaths?: ArtifactPaths;
 	truncated?: boolean;
 	structuredOutput?: unknown;
@@ -175,6 +177,19 @@ function tokenUsageFromAttempts(attempts: ModelAttempt[] | undefined): TokenUsag
 	}
 	const total = input + output;
 	return total > 0 ? { input, output, total } : null;
+}
+
+function usageFromAttempts(attempts: ModelAttempt[] | undefined): Usage {
+	const usage = emptyUsage();
+	for (const attempt of attempts ?? []) {
+		usage.input += attempt.usage?.input ?? 0;
+		usage.output += attempt.usage?.output ?? 0;
+		usage.cacheRead += attempt.usage?.cacheRead ?? 0;
+		usage.cacheWrite += attempt.usage?.cacheWrite ?? 0;
+		usage.cost += attempt.usage?.cost ?? 0;
+		usage.turns += attempt.usage?.turns ?? 0;
+	}
+	return usage;
 }
 
 function appendRecentStepOutput(step: RunnerStatusStep, lines: string[]): void {
@@ -645,6 +660,7 @@ async function runSingleStep(
 	model?: string;
 	attemptedModels?: string[];
 	modelAttempts?: ModelAttempt[];
+	usage: Usage;
 	artifactPaths?: ArtifactPaths;
 	interrupted?: boolean;
 	sessionFile?: string;
@@ -987,6 +1003,7 @@ async function runSingleStep(
 		model: finalResult?.model,
 		attemptedModels: attemptedModels.length > 0 ? attemptedModels : undefined,
 		modelAttempts,
+		usage: usageFromAttempts(modelAttempts),
 		artifactPaths,
 		interrupted: finalResult?.interrupted,
 		completionGuardTriggered: completionGuardTriggeredFinal,
@@ -1136,10 +1153,18 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 	const eventsPath = path.join(asyncDir, "events.jsonl");
 	const logPath = path.join(asyncDir, `subagent-log-${id}.md`);
 	const controlConfig = config.controlConfig ?? DEFAULT_CONTROL_CONFIG;
-	let activeChildInterrupt: (() => void) | undefined;
+	const activeChildInterrupts = new Map<number, () => void>();
 	let interrupted = false;
 	let currentActivityState: ActivityState | undefined;
 	let activityTimer: NodeJS.Timeout | undefined;
+	const bestEffortFailureCounts = new Map<string, number>();
+	const logBestEffortFailure = (context: string, error: unknown): void => {
+		const nextCount = (bestEffortFailureCounts.get(context) ?? 0) + 1;
+		bestEffortFailureCounts.set(context, nextCount);
+		if (nextCount <= 3 || nextCount === 10 || nextCount % 50 === 0) {
+			console.error(`[pi-subagents] ${context}:`, error);
+		}
+	};
 	let previousCumulativeTokens: TokenUsage = { input: 0, output: 0, total: 0 };
 	let latestSessionFile: string | undefined;
 
@@ -1226,6 +1251,40 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 
 	fs.mkdirSync(asyncDir, { recursive: true });
 	writeAtomicJson(statusPath, statusPayload);
+
+	const writeCrashResult = (reason: string) => {
+		try {
+			const now = Date.now();
+			const crashResult = buildRunnerCrashResultPayload({
+				id,
+				agent: flatSteps[0]?.agent ?? "unknown",
+				mode: config.resultMode ?? statusPayload.mode,
+				reason,
+				startedAt: overallStartTime,
+				now,
+				asyncDir,
+				cwd,
+				sessionId: config.sessionId,
+				topLevelIntercomTarget: config.controlIntercomTarget,
+				childIntercomTarget: config.childIntercomTargets?.[0],
+				taskIndex,
+				totalTasks,
+			});
+			fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+			fs.writeFileSync(resultPath, JSON.stringify(crashResult, null, 2));
+		} catch (error) {
+			logBestEffortFailure("Failed to write async runner crash result", error);
+		}
+	};
+	process.on("uncaughtException", (err) => {
+		writeCrashResult(`uncaughtException: ${err?.message ?? err}`);
+		process.exit(1);
+	});
+	process.on("unhandledRejection", (reason) => {
+		writeCrashResult(`unhandledRejection: ${reason}`);
+		process.exit(1);
+	});
+
 	const emitNestedSelfEvent = (type: "subagent.nested.updated" | "subagent.nested.completed"): void => {
 		if (!config.nestedRoute || !config.nestedSelf) return;
 		try {
@@ -1468,7 +1527,7 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 		statusPayload.lastActivityAt = now;
 		statusPayload.lastUpdate = now;
 		maybeEmitActiveLongRunning(flatIndex, now);
-		writeStatusPayload();
+		try { writeStatusPayload(); } catch (error) { logBestEffortFailure("Failed to write async status after child event", error); }
 	};
 	const updateRunnerActivityState = (now: number): boolean => {
 		if (!controlConfig.enabled) return false;
@@ -1523,14 +1582,20 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 			changed = true;
 		}
 		statusPayload.lastUpdate = now;
-		if (changed) writeStatusPayload();
+		if (changed) {
+			try { writeStatusPayload(); } catch (error) { logBestEffortFailure("Failed to write async activity status", error); }
+		}
 		return changed;
 	};
 	if (controlConfig.enabled) {
 		activityTimer = setInterval(() => {
 			if (statusPayload.state !== "running") return;
-			const now = Date.now();
-			updateRunnerActivityState(now);
+			try {
+				const now = Date.now();
+				updateRunnerActivityState(now);
+			} catch (error) {
+				logBestEffortFailure("Failed to update async activity state", error);
+			}
 		}, 1000);
 		activityTimer.unref?.();
 	}
@@ -1558,7 +1623,8 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 			ts: now,
 			runId: id,
 		}));
-		activeChildInterrupt?.();
+		for (const interrupt of activeChildInterrupts.values()) interrupt();
+		activeChildInterrupts.clear();
 	};
 	process.on(ASYNC_INTERRUPT_SIGNAL, interruptRunner);
 	appendJsonl(
@@ -1712,7 +1778,7 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 					statusPayload.steps[fi].exitCode = -1;
 					statusPayload.lastUpdate = skippedAt;
 					writeStatusPayload();
-					return { agent: task.agent, output: "(skipped — fail-fast)", exitCode: -1 as number | null, skipped: true };
+					return { agent: task.agent, output: "(skipped — fail-fast)", exitCode: -1 as number | null, skipped: true, usage: emptyUsage() };
 				}
 				const taskStartTime = Date.now();
 				statusPayload.currentStep = fi;
@@ -1740,7 +1806,8 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 					orchestratorIntercomTarget: config.controlIntercomTarget,
 					nestedRoute: config.nestedRoute,
 					registerInterrupt: (interrupt) => {
-						activeChildInterrupt = interrupt;
+						if (interrupt) activeChildInterrupts.set(fi, interrupt);
+						else activeChildInterrupts.delete(fi);
 					},
 					onAttemptStart: (attempt) => updateStepModel(fi, attempt.model, attempt.thinking),
 					onChildEvent: (event) => updateStepFromChildEvent(fi, event),
@@ -1786,6 +1853,7 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 					model: pr.model,
 					attemptedModels: pr.attemptedModels,
 					modelAttempts: pr.modelAttempts,
+					usage: pr.usage,
 					artifactPaths: pr.artifactPaths,
 					structuredOutput: pr.structuredOutput,
 					structuredOutputPath: pr.structuredOutputPath,
@@ -1926,7 +1994,7 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 							appendJsonl(eventsPath, JSON.stringify({
 								type: "subagent.step.failed", ts: skippedAt, runId: id, stepIndex: fi, agent: task.agent, exitCode: -1, durationMs: 0,
 							}));
-							return { agent: task.agent, output: "(skipped — fail-fast)", exitCode: -1 as number | null, skipped: true };
+							return { agent: task.agent, output: "(skipped — fail-fast)", exitCode: -1 as number | null, skipped: true, usage: emptyUsage() };
 						}
 
 						const taskStartTime = Date.now();
@@ -1966,7 +2034,8 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 							orchestratorIntercomTarget: config.controlIntercomTarget,
 							nestedRoute: config.nestedRoute,
 							registerInterrupt: (interrupt) => {
-								activeChildInterrupt = interrupt;
+								if (interrupt) activeChildInterrupts.set(fi, interrupt);
+								else activeChildInterrupts.delete(fi);
 							},
 							onAttemptStart: (attempt) => updateStepModel(fi, attempt.model, attempt.thinking),
 							onChildEvent: (event) => updateStepFromChildEvent(fi, event),
@@ -2053,14 +2122,15 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 						model: pr.model,
 						attemptedModels: pr.attemptedModels,
 						modelAttempts: pr.modelAttempts,
+						usage: pr.usage,
 						artifactPaths: pr.artifactPaths,
-							structuredOutput: pr.structuredOutput,
-							structuredOutputPath: pr.structuredOutputPath,
-							structuredOutputSchemaPath: pr.structuredOutputSchemaPath,
-							acceptance: pr.acceptance,
-							resourceLimitExceeded: pr.resourceLimitExceeded,
-						});
-					}
+						structuredOutput: pr.structuredOutput,
+						structuredOutputPath: pr.structuredOutputPath,
+						structuredOutputSchemaPath: pr.structuredOutputSchemaPath,
+						acceptance: pr.acceptance,
+						resourceLimitExceeded: pr.resourceLimitExceeded,
+					});
+				}
 				for (let t = 0; t < group.parallel.length; t++) {
 					const outputName = group.parallel[t]?.outputName;
 					if (outputName) outputs[outputName] = outputEntryFromAsyncResult({
@@ -2134,7 +2204,8 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 				orchestratorIntercomTarget: config.controlIntercomTarget,
 				nestedRoute: config.nestedRoute,
 				registerInterrupt: (interrupt) => {
-					activeChildInterrupt = interrupt;
+					if (interrupt) activeChildInterrupts.set(flatIndex, interrupt);
+					else activeChildInterrupts.delete(flatIndex);
 				},
 				onAttemptStart: (attempt) => updateStepModel(flatIndex, attempt.model, attempt.thinking),
 				onChildEvent: (event) => updateStepFromChildEvent(flatIndex, event),
@@ -2155,6 +2226,7 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 				model: singleResult.model,
 				attemptedModels: singleResult.attemptedModels,
 				modelAttempts: singleResult.modelAttempts,
+				usage: singleResult.usage,
 				artifactPaths: singleResult.artifactPaths,
 				structuredOutput: singleResult.structuredOutput,
 				structuredOutputPath: singleResult.structuredOutputPath,
@@ -2364,6 +2436,7 @@ async function runSubagent(config: SubagentRunConfig): Promise<void> {
 				model: r.model,
 				attemptedModels: r.attemptedModels,
 				modelAttempts: r.modelAttempts,
+				usage: r.usage,
 				artifactPaths: r.artifactPaths,
 				truncated: r.truncated,
 				structuredOutput: r.structuredOutput,
